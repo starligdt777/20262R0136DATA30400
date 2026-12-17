@@ -83,6 +83,14 @@ class Data:
             return None
         return np.array([self.id2idx[q["item_id"]] for q in insts], dtype=np.int64)
 
+    def gold_for(self, split, qids):
+        """Gold catalog indices aligned with `qids` (None for unlabelled splits)."""
+        insts = self.splits[split]
+        if "item_id" not in insts[0]:
+            return None
+        by_qid = {q["query_id"]: self.id2idx[q["item_id"]] for q in insts}
+        return np.array([by_qid[q] for q in qids], dtype=np.int64)
+
 
 # ----------------------------------------------------------------------------- text
 
@@ -176,9 +184,18 @@ def load_run(name, split):
     return list(z["qids"]), z["idx"].astype(np.int64), z["scores"]
 
 
+def load_run_map(name, split):
+    """qid -> (idx row, score row). Split 'full' is assembled from the 'train' and 'dev' runs."""
+    out = {}
+    for s in (["train", "dev"] if split == "full" else [split]):
+        qids, idx, sc = load_run(name, s)
+        out.update({q: (i, v) for q, i, v in zip(qids, idx, sc)})
+    return out
+
+
 def evaluate_and_save(name, split, data, qids, idx, scores, extra=""):
     save_run(name, split, qids, idx, scores)
-    gold = data.gold(split)
+    gold = data.gold_for(split, qids)
     if gold is not None:
         log_metrics(name, split, recall_at(idx, gold), extra)
 
