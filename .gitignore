@@ -1,0 +1,22 @@
+# Course-provided dataset and assignment PDF (not redistributed)
+project_release/
+final_project.pdf
+*.json
+!configs/*.json
+
+# Generated artifacts
+outputs/
+submissions/
+*.csv
+*.npz
+*.npy
+*.pt
+*.safetensors
+
+# Environment
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.cache/
+wandb/
