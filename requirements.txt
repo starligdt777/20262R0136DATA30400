@@ -1,0 +1,6 @@
+torch>=2.3
+transformers>=4.48
+numpy>=1.26
+scipy>=1.11
+PyStemmer>=2.2
+tqdm>=4.66
