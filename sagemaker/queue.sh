@@ -72,4 +72,9 @@ step hyb4         "$PY -m src.fuse --runs bienc_e5l_r3 hyb3 --tune --metric R@50
 step rr5_ret      "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb4 --name rr5 --splits dev test && $(sub rr5)"
 step final6       "$PY -m src.fuse --runs rr5 rr_h3 hyb4 --tune --metric R@10 --name final6 --splits dev test && $(sub final6)"
 
+# ---- session 4: re-tune the ensembles with the wider weight grid (CPU only, a few minutes) -------
+# final4 hit the old grid edge (hyb3 weight 3.0) and scored below final_h3
+step final4w      "$PY -m src.fuse --runs rr4 rr_h3 hyb3 --tune --metric R@10 --name final4w --splits dev test && $(sub final4w)"
+step final7       "$PY -m src.fuse --runs rr5 rr4 rr_h3 hyb4 --tune --metric R@10 --name final7 --splits dev test && $(sub final7)"
+
 echo "[$(date +%H:%M:%S)] queue finished"
