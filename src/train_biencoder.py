@@ -6,7 +6,6 @@ Augmentation: review order is shuffled and, with probability --subset_p, only a 
   python -m src.train_biencoder --init intfloat/e5-base-v2 --out outputs/models/bienc_e5b
 """
 import argparse
-import json
 import math
 import time
 
@@ -15,7 +14,7 @@ import torch
 import torch.nn.functional as F
 from transformers import get_linear_schedule_with_warmup
 
-from .common import SEED, Data, item_text, load_run_map, log, query_text, review_texts, set_seed
+from .common import SEED, Data, item_text, load_run_map, log, query_text, review_texts, save_checkpoint, set_seed
 from .encoder import Encoder, autocast, device
 
 
@@ -132,13 +131,9 @@ def main():
                 run_loss, run_acc, n_log = 0.0, 0.0, 0
             if step >= total:
                 break
+        save_checkpoint(enc, args, epoch, t0)
         if step >= total:
             break
-
-    enc.save(args.out)
-    with open(f"{args.out}/train_args.json", "w") as f:
-        json.dump(vars(args), f, indent=1)
-    log(f"saved model to {args.out} ({time.time() - t0:.0f}s)")
 
 
 if __name__ == "__main__":

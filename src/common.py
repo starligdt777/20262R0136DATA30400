@@ -35,6 +35,14 @@ def log(*args):
     print(time.strftime("[%H:%M:%S]"), *args, flush=True)
 
 
+def save_checkpoint(model, args, epoch, t0):
+    """Save after every epoch so a stopped instance keeps the last finished epoch."""
+    model.save(args.out)
+    with open(Path(args.out) / "train_args.json", "w") as f:
+        json.dump({**vars(args), "completed_epochs": epoch + 1}, f, indent=1)
+    log(f"saved checkpoint after epoch {epoch} to {args.out} ({time.time() - t0:.0f}s)")
+
+
 # ----------------------------------------------------------------------------- data
 
 def load_json(path):
