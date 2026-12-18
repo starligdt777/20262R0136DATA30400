@@ -65,5 +65,11 @@ step rr4_train    "$PY -m src.train_reranker --cand_run hyb3 --epochs 2 --out $M
 step rr4_ret      "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb3 --name rr4 --splits dev test && $(sub rr4)"
 step final4       "$PY -m src.fuse --runs rr4 rr_h3 hyb3 --tune --metric R@10 --name final4 --splits dev test && $(sub final4)"
 step final5       "$PY -m src.fuse --runs rr4 rr_h3 rr2 hyb3 --tune --metric R@10 --name final5 --splits dev test && $(sub final5)"
+# E5-large was the biggest single gain (dev R@10 0.723): retrain it on round-3 negatives mined from hyb3
+step bienl3_train "$PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb3 --lr 1e-5 --epochs 2 --out $M/bienc_e5l_r3"
+step bienl3_ret   "$PY -m src.dense --model $M/bienc_e5l_r3 --name bienc_e5l_r3 --splits train dev test --recompute --bs 64 && $(sub bienc_e5l_r3)"
+step hyb4         "$PY -m src.fuse --runs bienc_e5l_r3 hyb3 --tune --metric R@50 --name hyb4 --splits train dev test && $(sub hyb4)"
+step rr5_ret      "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb4 --name rr5 --splits dev test && $(sub rr5)"
+step final6       "$PY -m src.fuse --runs rr5 rr_h3 hyb4 --tune --metric R@10 --name final6 --splits dev test && $(sub final6)"
 
 echo "[$(date +%H:%M:%S)] queue finished"
