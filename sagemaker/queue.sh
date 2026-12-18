@@ -55,7 +55,15 @@ step final2       "$PY -m src.fuse --runs rr2 hyb2 --tune --metric R@10 --name f
 step bienl_train  "$PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb --lr 1e-5 --epochs 2 --out $M/bienc_e5l"
 step bienl_ret    "$PY -m src.dense --model $M/bienc_e5l --name bienc_e5l --splits train dev test --recompute --bs 64 && $(sub bienc_e5l)"
 step hyb3         "$PY -m src.fuse --runs bienc_e5l bienc_e5b_r2 bm25 --tune --metric R@50 --name hyb3 --splits train dev test && $(sub hyb3)"
-step rr3_ret      "$PY -m src.rerank --model $M/rr_e5b --cand_run hyb3 --name rr3 --splits dev test && $(sub rr3)"
-step final3       "$PY -m src.fuse --runs rr3 hyb3 --tune --metric R@10 --name final3 --splits dev test && $(sub final3)"
+
+# ---- session 3: MiniLM rerankers on the E5-large hybrid + reranker ensemble ---------------------
+# the E5-initialised cross-encoder (rr2) was weaker than MiniLM (dev R@10 0.669 vs 0.677) and 4x slower,
+# so reranking of hyb3 uses MiniLM only
+step rr_h3_ret    "$PY -m src.rerank --model $M/rr_minilm --cand_run hyb3 --name rr_h3 --splits dev test && $(sub rr_h3)"
+step final_h3     "$PY -m src.fuse --runs rr_h3 hyb3 --tune --metric R@10 --name final_h3 --splits dev test && $(sub final_h3)"
+step rr4_train    "$PY -m src.train_reranker --cand_run hyb3 --epochs 2 --out $M/rr_minilm2"
+step rr4_ret      "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb3 --name rr4 --splits dev test && $(sub rr4)"
+step final4       "$PY -m src.fuse --runs rr4 rr_h3 hyb3 --tune --metric R@10 --name final4 --splits dev test && $(sub final4)"
+step final5       "$PY -m src.fuse --runs rr4 rr_h3 rr2 hyb3 --tune --metric R@10 --name final5 --splits dev test && $(sub final5)"
 
 echo "[$(date +%H:%M:%S)] queue finished"
