@@ -6,9 +6,11 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 PY=${PYTHON:-python}
-export HF_HOME=${HF_HOME:-/home/ec2-user/SageMaker/hf} PYTHONHASHSEED=42 TOKENIZERS_PARALLELISM=false
+# tokenizer threads matter: single-threaded tokenization was the reranker bottleneck (~335 pairs/s)
+export HF_HOME=${HF_HOME:-/home/ec2-user/SageMaker/hf} PYTHONHASHSEED=42 TOKENIZERS_PARALLELISM=true
 SID=${STUDENT_ID:-studentID}
 M=outputs/models
+sub() { echo "$PY -m src.make_submission --run $1 --out submissions/$1/${SID}_final.csv"; }  # one folder per run
 mkdir -p logs outputs/done submissions
 
 step() {
@@ -39,5 +41,21 @@ step hyb         "$PY -m src.fuse --runs bienc_e5b bm25 --tune --metric R@50 --n
 step rr_train    "$PY -m src.train_reranker --cand_run hyb --out $M/rr_minilm"
 step rr_ret      "$PY -m src.rerank --model $M/rr_minilm --cand_run hyb --name rr --splits dev test && $PY -m src.make_submission --run rr --out submissions/rr.csv"
 step final       "$PY -m src.fuse --runs rr hyb --tune --metric R@10 --name final --splits dev test && $PY -m src.make_submission --run final --out submissions/${SID}_final.csv"
+
+# ---- session 2: round-2 hard negatives, domain-adapted cross-encoder, E5-large ----------------
+# round-2 negatives: mined from the fine-tuned hybrid ('hyb') instead of BM25
+step bienc2_train "$PY -m src.train_biencoder --init intfloat/e5-base-v2 --hn_runs hyb --out $M/bienc_e5b_r2"
+step bienc2_ret   "$PY -m src.dense --model $M/bienc_e5b_r2 --name bienc_e5b_r2 --splits train dev test --recompute && $(sub bienc_e5b_r2)"
+step hyb2         "$PY -m src.fuse --runs bienc_e5b_r2 bm25 --tune --metric R@50 --name hyb2 --splits train dev test && $(sub hyb2)"
+# cross-encoder initialised from the fine-tuned bi-encoder (domain-adapted) instead of MS MARCO MiniLM
+step rr2_train    "$PY -m src.train_reranker --init $M/bienc_e5b_r2 --cand_run hyb2 --lr 2e-5 --grad_ckpt --out $M/rr_e5b"
+step rr2_ret      "$PY -m src.rerank --model $M/rr_e5b --cand_run hyb2 --name rr2 --splits dev test && $(sub rr2)"
+step final2       "$PY -m src.fuse --runs rr2 hyb2 --tune --metric R@10 --name final2 --splits dev test && $(sub final2)"
+# larger bi-encoder with round-2 negatives
+step bienl_train  "$PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb --lr 1e-5 --epochs 2 --out $M/bienc_e5l"
+step bienl_ret    "$PY -m src.dense --model $M/bienc_e5l --name bienc_e5l --splits train dev test --recompute --bs 64 && $(sub bienc_e5l)"
+step hyb3         "$PY -m src.fuse --runs bienc_e5l bienc_e5b_r2 bm25 --tune --metric R@50 --name hyb3 --splits train dev test && $(sub hyb3)"
+step rr3_ret      "$PY -m src.rerank --model $M/rr_e5b --cand_run hyb3 --name rr3 --splits dev test && $(sub rr3)"
+step final3       "$PY -m src.fuse --runs rr3 hyb3 --tune --metric R@10 --name final3 --splits dev test && $(sub final3)"
 
 echo "[$(date +%H:%M:%S)] queue finished"

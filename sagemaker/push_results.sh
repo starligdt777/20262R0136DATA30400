@@ -8,7 +8,7 @@ R=${RESULTS_REPO:-/home/ec2-user/SageMaker/bda-final-runs}
 mkdir -p "$R/logs" "$R/submissions"
 cp -f logs/*.log "$R/logs/" 2>/dev/null || true
 cp -f outputs/results.tsv outputs/bm25_tuning*.json "$R/" 2>/dev/null || true
-cp -f submissions/*.csv "$R/submissions/" 2>/dev/null || true
+cp -rf submissions/. "$R/submissions/" 2>/dev/null || true
 cd "$R"
 git add -A
 git -c user.name=sagemaker -c user.email=sagemaker@noreply.local commit -q -m "${1:-update}" || exit 0
