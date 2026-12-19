@@ -1,43 +1,79 @@
 #!/usr/bin/env bash
-# End-to-end pipeline. Reproduces every reported submission (BM25, zero-shot dense, fine-tuned dense,
-# hybrid, learning-to-rank reranker, final) under ./submissions.
-#   STUDENT_ID=<id> bash run_all.sh
-# Expensive training steps are skipped when their output already exists (set FORCE=1 to retrain).
+# End-to-end pipeline. Reproduces the final submission and every intermediate one reported
+# (BM25, zero-shot dense, fine-tuned dense, hybrids, LTR rerankers, ensembles) as submissions/<run>/<id>_final.csv.
+#   STUDENT_ID=<id> bash run_all.sh          # ~10 GPU-hours on one NVIDIA L4 (24 GB)
+# Training steps are skipped when their model already exists (set FORCE=1 to retrain).
 set -euo pipefail
 cd "$(dirname "$0")"
-export PYTHONHASHSEED=42
+export PYTHONHASHSEED=42 TOKENIZERS_PARALLELISM=true
 PY=${PYTHON:-python}
 STUDENT_ID=${STUDENT_ID:-studentID}
 FORCE=${FORCE:-0}
-SUB=submissions
-MODELS=outputs/models
+M=outputs/models
 
 need() { [ "$FORCE" = 1 ] || [ ! -f "$1" ]; }
+sub() { $PY -m src.make_submission --run "$1" --out "submissions/$1/${STUDENT_ID}_final.csv"; }
 
-# 1. BM25 (CPU)
+# 1. BM25 (CPU, ~3 min)
 $PY -m src.bm25 --splits train dev test
-$PY -m src.make_submission --run bm25 --out $SUB/bm25.csv
+sub bm25
 
-# 2. Zero-shot dense retrieval (E5-base); three ways of using the five reviews
+# 2. Zero-shot dense retrieval with E5-base; three ways of using the five reviews (~5 min)
 $PY -m src.dense --model intfloat/e5-base-v2 --name e5b_zs --aggs concat mean max --splits dev test
-$PY -m src.make_submission --run e5b_zs-concat --out $SUB/e5b_zs.csv
+sub e5b_zs-concat
 
-# 3. Fine-tuned bi-encoder (InfoNCE, in-batch + BM25 hard negatives, review subset augmentation)
-need $MODELS/bienc_e5b/encoder_config.json && \
-    $PY -m src.train_biencoder --init intfloat/e5-base-v2 --out $MODELS/bienc_e5b
-$PY -m src.dense --model $MODELS/bienc_e5b --name bienc_e5b --splits train dev test --recompute
-$PY -m src.make_submission --run bienc_e5b --out $SUB/bienc_e5b.csv
-
-# 4. Hybrid first stage (weights tuned on dev for candidate recall)
+# 3. Fine-tuned E5-base bi-encoder (InfoNCE, in-batch + BM25 hard negatives) and hybrid with BM25 (~50 min)
+need $M/bienc_e5b/encoder_config.json && \
+    $PY -m src.train_biencoder --init intfloat/e5-base-v2 --out $M/bienc_e5b
+$PY -m src.dense --model $M/bienc_e5b --name bienc_e5b --splits train dev test --recompute
+sub bienc_e5b
 $PY -m src.fuse --runs bienc_e5b bm25 --tune --metric R@50 --name hyb --splits train dev test
-$PY -m src.make_submission --run hyb --out $SUB/hyb.csv
+sub hyb
 
-# 5. Cross-encoder reranker fine-tuned with a listwise learning-to-rank loss
-need $MODELS/rr_minilm/reranker_config.json && \
-    $PY -m src.train_reranker --cand_run hyb --out $MODELS/rr_minilm
-$PY -m src.rerank --model $MODELS/rr_minilm --cand_run hyb --name rr --splits dev test
-$PY -m src.make_submission --run rr --out $SUB/rr.csv
-
-# 6. Final ranking: reranker score fused with the first stage
+# 4. MiniLM cross-encoder fine-tuned with a listwise LTR loss on hyb candidates, fused with hyb (~35 + 45 min)
+need $M/rr_minilm/reranker_config.json && \
+    $PY -m src.train_reranker --cand_run hyb --out $M/rr_minilm
+$PY -m src.rerank --model $M/rr_minilm --cand_run hyb --name rr --splits dev test
+sub rr
 $PY -m src.fuse --runs rr hyb --tune --metric R@10 --name final --splits dev test
-$PY -m src.make_submission --run final --out $SUB/${STUDENT_ID}_final.csv
+sub final
+
+# 5. Round-2 hard negatives mined from hyb: E5-base again and E5-large (~45 + 95 min)
+need $M/bienc_e5b_r2/encoder_config.json && \
+    $PY -m src.train_biencoder --init intfloat/e5-base-v2 --hn_runs hyb --out $M/bienc_e5b_r2
+$PY -m src.dense --model $M/bienc_e5b_r2 --name bienc_e5b_r2 --splits train dev test --recompute
+sub bienc_e5b_r2
+$PY -m src.fuse --runs bienc_e5b_r2 bm25 --tune --metric R@50 --name hyb2 --splits train dev test
+sub hyb2
+need $M/bienc_e5l/encoder_config.json && \
+    $PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb --lr 1e-5 --epochs 2 --out $M/bienc_e5l
+$PY -m src.dense --model $M/bienc_e5l --name bienc_e5l --splits train dev test --recompute --bs 64
+sub bienc_e5l
+$PY -m src.fuse --runs bienc_e5l bienc_e5b_r2 bm25 --tune --metric R@50 --name hyb3 --splits train dev test
+sub hyb3
+
+# 6. Rerank hyb3: the step-4 reranker and a 2-epoch MiniLM reranker trained on hyb3 candidates (~40 + 65 + 40 min)
+$PY -m src.rerank --model $M/rr_minilm --cand_run hyb3 --name rr_h3 --splits dev test
+sub rr_h3
+$PY -m src.fuse --runs rr_h3 hyb3 --tune --metric R@10 --name final_h3 --splits dev test
+sub final_h3
+need $M/rr_minilm2/reranker_config.json && \
+    $PY -m src.train_reranker --cand_run hyb3 --epochs 2 --out $M/rr_minilm2
+$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb3 --name rr4 --splits dev test
+sub rr4
+
+# 7. Round-3 hard negatives mined from hyb3 for E5-large, reranked by the 2-epoch MiniLM (~95 + 40 min)
+need $M/bienc_e5l_r3/encoder_config.json && \
+    $PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb3 --lr 1e-5 --epochs 2 --out $M/bienc_e5l_r3
+$PY -m src.dense --model $M/bienc_e5l_r3 --name bienc_e5l_r3 --splits train dev test --recompute --bs 64
+sub bienc_e5l_r3
+$PY -m src.fuse --runs bienc_e5l_r3 hyb3 --tune --metric R@50 --name hyb4 --splits train dev test
+sub hyb4
+$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb4 --name rr5 --splits dev test
+sub rr5
+
+# 8. Final ranking: reranker ensemble fused with the first stage (weights tuned on dev R@10)
+$PY -m src.fuse --runs rr5 rr4 rr_h3 hyb4 --tune --metric R@10 --name final7 --splits dev test
+sub final7
+cp submissions/final7/${STUDENT_ID}_final.csv submissions/${STUDENT_ID}_final.csv
+echo "final submission: submissions/${STUDENT_ID}_final.csv"
