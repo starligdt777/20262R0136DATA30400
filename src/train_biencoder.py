@@ -14,7 +14,8 @@ import torch
 import torch.nn.functional as F
 from transformers import get_linear_schedule_with_warmup
 
-from .common import SEED, Data, item_text, load_run_map, log, query_text, review_texts, save_checkpoint, set_seed
+from .common import (SEED, Data, item_text, load_pseudo, load_run_map, log, query_text, review_texts,
+                     save_checkpoint, set_seed)
 from .encoder import Encoder, autocast, device
 
 
@@ -58,6 +59,7 @@ def main():
     ap.add_argument("--min_reviews", type=int, default=2)
     ap.add_argument("--no_grad_ckpt", action="store_true")
     ap.add_argument("--log_every", type=int, default=50)
+    ap.add_argument("--pseudo", default=None, help="self-training labels from src/pseudo_label.py, added to training")
     ap.add_argument("--limit", type=int, default=None, help="debug: first N training instances")
     ap.add_argument("--max_steps", type=int, default=None, help="debug: stop after N steps")
     args = ap.parse_args()
@@ -66,26 +68,36 @@ def main():
     data = Data()
     insts = data.queries(args.train_split)[:args.limit]
     qids = [q["query_id"] for q in insts]
-    gold = data.gold_for(args.train_split, qids)
+    gold = [int(g) for g in data.gold_for(args.train_split, qids)]
     reviews = [review_texts(q) for q in insts]
     item_texts = [item_text(it) for it in data.catalog]
-    hn_maps = [load_run_map(r, args.train_split) for r in args.hn_runs]
-    hn_rows = [[m[q][0] for m in hn_maps] for q in qids]
-    log(f"training on {len(insts)} instances; hard negatives from {args.hn_runs}")
+    hn_maps = {args.train_split: [load_run_map(r, args.train_split) for r in args.hn_runs]}
+    hn_rows = [[m[q][0] for m in hn_maps[args.train_split]] for q in qids]
+    log(f"training on {len(insts)} labelled instances; hard negatives from {args.hn_runs}")
+    if args.pseudo:  # self-training: confident predictions on unlabelled queries
+        pseudo = load_pseudo(data, args.pseudo)
+        for split, q, item in pseudo:
+            if split not in hn_maps:
+                hn_maps[split] = [load_run_map(r, split) for r in args.hn_runs]
+            reviews.append(review_texts(q))
+            gold.append(item)
+            hn_rows.append([m[q["query_id"]][0] for m in hn_maps[split]])
+        log(f"+ {len(pseudo)} pseudo-labelled instances from {args.pseudo}")
+    n_inst = len(reviews)
 
     dev = device()
     enc = Encoder(args.init).to(dev)
     if not args.no_grad_ckpt:
         enc.model.gradient_checkpointing_enable()
     opt = torch.optim.AdamW(enc.parameters(), lr=args.lr, weight_decay=args.wd)
-    steps_per_epoch = math.ceil(len(insts) / args.bs)
+    steps_per_epoch = math.ceil(n_inst / args.bs)
     total = steps_per_epoch * args.epochs if args.max_steps is None else min(args.max_steps, steps_per_epoch * args.epochs)
     sched = get_linear_schedule_with_warmup(opt, int(total * args.warmup), total)
 
     step, t0 = 0, time.time()
     for epoch in range(args.epochs):
         rng = np.random.default_rng(SEED + epoch)
-        perm = rng.permutation(len(insts))
+        perm = rng.permutation(n_inst)
         enc.train()
         run_loss, run_acc, n_log = 0.0, 0.0, 0
         for s in range(0, len(perm), args.bs):

@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from transformers import get_linear_schedule_with_warmup
 
-from .common import SEED, Data, load_run_map, log, review_texts, save_checkpoint, set_seed
+from .common import SEED, Data, load_pseudo, load_run_map, log, review_texts, save_checkpoint, set_seed
 from .encoder import autocast, device
 from .reranker import Reranker
 
@@ -52,6 +52,7 @@ def main():
     ap.add_argument("--item_words", type=int, default=160)
     ap.add_argument("--grad_ckpt", action="store_true")
     ap.add_argument("--log_every", type=int, default=100)
+    ap.add_argument("--pseudo", default=None, help="self-training labels from src/pseudo_label.py, added to training")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--max_steps", type=int, default=None)
     args = ap.parse_args()
@@ -60,15 +61,26 @@ def main():
     data = Data()
     insts = data.queries(args.train_split)[:args.limit]
     qids = [q["query_id"] for q in insts]
-    gold = data.gold_for(args.train_split, qids)
+    gold = [int(g) for g in data.gold_for(args.train_split, qids)]
     reviews = [review_texts(q) for q in insts]
-    cand = load_run_map(args.cand_run, args.train_split)
+    cand = {args.train_split: load_run_map(args.cand_run, args.train_split)}
     negs = []
     for q, g in zip(qids, gold):
-        row = cand[q][0][:args.neg_depth]
+        row = cand[args.train_split][q][0][:args.neg_depth]
         negs.append(row[row != g])
     log(f"training reranker on {len(insts)} groups (1 gold + {args.group - 1} negatives from top-{args.neg_depth} "
         f"of '{args.cand_run}'), loss={args.loss}")
+    if args.pseudo:  # self-training: confident predictions on unlabelled queries
+        pseudo = load_pseudo(data, args.pseudo)
+        for split, q, item in pseudo:
+            if split not in cand:
+                cand[split] = load_run_map(args.cand_run, split)
+            row = cand[split][q["query_id"]][0][:args.neg_depth]
+            reviews.append(review_texts(q))
+            gold.append(item)
+            negs.append(row[row != item])
+        log(f"+ {len(pseudo)} pseudo-labelled groups from {args.pseudo}")
+    n_inst = len(reviews)
 
     dev = device()
     rr = Reranker(args.init, args.max_len, args.per_review_words, args.item_words).to(dev)
@@ -82,7 +94,7 @@ def main():
         return doc_cache[j]
 
     opt = torch.optim.AdamW(rr.parameters(), lr=args.lr, weight_decay=args.wd)
-    steps_per_epoch = math.ceil(len(insts) / args.bs)
+    steps_per_epoch = math.ceil(n_inst / args.bs)
     total = steps_per_epoch * args.epochs if args.max_steps is None else min(args.max_steps, steps_per_epoch * args.epochs)
     sched = get_linear_schedule_with_warmup(opt, int(total * args.warmup), total)
     micro = args.micro_bs or args.bs
@@ -91,7 +103,7 @@ def main():
     run_loss, run_acc, n_log = 0.0, 0.0, 0
     for epoch in range(args.epochs):
         rng = np.random.default_rng(SEED + epoch)
-        perm = rng.permutation(len(insts))
+        perm = rng.permutation(n_inst)
         rr.train()
         for s in range(0, len(perm), args.bs):
             b = perm[s:s + args.bs]

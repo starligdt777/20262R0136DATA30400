@@ -201,6 +201,17 @@ def load_run_map(name, split):
     return out
 
 
+def load_pseudo(data, path):
+    """Self-training instances written by src/pseudo_label.py -> list of (split, query instance, item index)."""
+    by_split, out = {}, []
+    for p in load_json(path)["labels"]:
+        split = p["split"]
+        if split not in by_split:
+            by_split[split] = {q["query_id"]: q for q in data.queries(split)}
+        out.append((split, by_split[split][p["query_id"]], int(p["item_idx"])))
+    return out
+
+
 def evaluate_and_save(name, split, data, qids, idx, scores, extra=""):
     save_run(name, split, qids, idx, scores)
     gold = data.gold_for(split, qids)
