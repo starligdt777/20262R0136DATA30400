@@ -77,22 +77,54 @@ step final6       "$PY -m src.fuse --runs rr5 rr_h3 hyb4 --tune --metric R@10 --
 step final4w      "$PY -m src.fuse --runs rr4 rr_h3 hyb3 --tune --metric R@10 --name final4w --splits dev test && $(sub final4w)"
 step final7       "$PY -m src.fuse --runs rr5 rr4 rr_h3 hyb4 --tune --metric R@10 --name final7 --splits dev test && $(sub final7)"
 
-# ---- session 5: LTR loss ablation (dev only) and a base-size MS MARCO cross-encoder ---------------
+# ---- session 6: longer, harder, self-trained E5-large; time-boxed to finish well before 17:00 KST ------
+# The E5-large bi-encoder is under-trained (train R@10 0.765 vs dev 0.723 after 2 epochs), and round 3 showed
+# that new negatives alone do not help at the same budget. So training continues from the bienc_e5l checkpoint with
+#   - 2 hard negatives per query from the top-50 of hyb4 (was 1 from ranks 3-100), and
+#   - self-training pairs: confident final7 predictions on the unlabelled dev+test queries (allowed by the task).
+# Training must end by TRAIN_END (KST); retrieval, fusion and reranking afterwards take about 55 minutes.
+# The step count comes from the minutes left (11.5 s/step estimate); --max_minutes is the hard guard.
+TRAIN_END=${TRAIN_END:-15:45}
+if [ ! -f outputs/done/bienst_train ]; then
+    if [ -z "${TRAIN_MIN:-}" ]; then
+        TRAIN_MIN=$(( ( $(TZ=KST-9 date -d "$TRAIN_END" +%s) - $(date +%s) ) / 60 - 6 ))  # 6 min: steps before training
+        [ "$TRAIN_MIN" -gt 135 ] && TRAIN_MIN=135
+    fi
+    if [ "$TRAIN_MIN" -lt 30 ]; then
+        echo "only $TRAIN_MIN min left before $TRAIN_END KST: too late for session 6 (set TRAIN_MIN=<minutes> to force)"; exit 1
+    fi
+    ST_STEPS=$(( TRAIN_MIN * 600 / 115 ))
+    echo "session 6: training budget $TRAIN_MIN min = $ST_STEPS steps"
+fi
+ST="--hn_runs hyb4 --hn_lo 0 --hn_hi 50 --pseudo outputs/pseudo/final7.json --lr 1e-5"
+ST_TRAIN="$PY -m src.train_biencoder --init $M/bienc_e5l $ST --epochs 4 --max_steps ${ST_STEPS:-0} --max_minutes ${TRAIN_MIN:-0} --out $M/bienc_e5l_st"
+step pseudo1      "$PY -m src.pseudo_label --run final7 --precision 0.8 --out outputs/pseudo/final7.json"
+# 20-second run of the new code path (pseudo pairs, 2 hard negatives, time guard, checkpoint) before the long job
+step smoke6       "$PY -m src.train_biencoder --init intfloat/e5-base-v2 $ST --n_hard 2 --limit 256 --bs 16 --max_steps 500 --max_minutes 0.3 --log_every 1 --out $M/debug_bienc_st"
+# falls back to one hard negative per query if the larger batch fails early (out of memory)
+step bienst_train "t0=\$SECONDS; PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True $ST_TRAIN --n_hard 2 || { [ \$((SECONDS - t0)) -lt 600 ] && echo 'retrying with --n_hard 1' && $ST_TRAIN --n_hard 1; }"
+step bienst_ret   "$PY -m src.dense --model $M/bienc_e5l_st --name bienc_e5l_st --splits dev test --recompute --bs 64 && $(sub bienc_e5l_st)"
+step hyb5         "$PY -m src.fuse --runs bienc_e5l_st hyb4 --tune --metric R@50 --name hyb5 --splits dev test && $(sub hyb5)"
+# safe point before the 40-minute reranking pass: existing reranker scores (rr5, on hyb4's top-50) + new first stage
+step final9a      "$PY -m src.fuse --runs rr5 hyb5 --tune --metric R@10 --name final9a --splits dev test && $(sub final9a)"
+step rr6_ret      "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb5 --name rr6 --splits dev test && $(sub rr6)"
+# one fusion weight only: differences between the earlier multi-run ensembles were within dev noise (+-1 point)
+step final9       "$PY -m src.fuse --runs rr6 hyb5 --tune --metric R@10 --name final9 --splits dev test && $(sub final9)"
+
+if [ "${EXTRA:-0}" != 1 ]; then
+    echo "[$(date +%H:%M:%S)] queue finished (EXTRA=1 also runs the LTR loss ablation and the ELECTRA reranker, ~5 h)"
+    exit 0
+fi
+
+# ---- optional (EXTRA=1), session 5: LTR loss ablation (dev only) and a base-size MS MARCO cross-encoder ---------------
 # same setup as rr (MiniLM, hyb candidates, 1 epoch, listwise); only the loss differs
 step rrpair_train  "$PY -m src.train_reranker --cand_run hyb --loss pairwise --out $M/rr_minilm_pair"
 step rrpair_ret    "$PY -m src.rerank --model $M/rr_minilm_pair --cand_run hyb --name rr_pair --splits dev && $PY -m src.fuse --runs rr_pair hyb --tune --metric R@10 --name final_pair --splits dev"
 step rrpoint_train "$PY -m src.train_reranker --cand_run hyb --loss pointwise --out $M/rr_minilm_point"
 step rrpoint_ret   "$PY -m src.rerank --model $M/rr_minilm_point --cand_run hyb --name rr_point --splits dev && $PY -m src.fuse --runs rr_point hyb --tune --metric R@10 --name final_point --splits dev"
 
-# ---- session 6: self-training on the unlabelled test reviews (allowed by the task description) ----------
-# confident final7 predictions (dev-calibrated top-1 precision 0.8) on dev+test become extra training pairs
-step pseudo1       "$PY -m src.pseudo_label --run final7 --precision 0.8 --out outputs/pseudo/final7.json"
-step bienst_train  "$PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb4 --pseudo outputs/pseudo/final7.json --lr 1e-5 --epochs 2 --out $M/bienc_e5l_st"
-step bienst_ret    "$PY -m src.dense --model $M/bienc_e5l_st --name bienc_e5l_st --splits train dev test --recompute --bs 64 && $(sub bienc_e5l_st)"
-step hyb5          "$PY -m src.fuse --runs bienc_e5l_st hyb4 --tune --metric R@50 --name hyb5 --splits train dev test && $(sub hyb5)"
-step rr6_ret       "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb5 --name rr6 --splits dev test && $(sub rr6)"
-step final9        "$PY -m src.fuse --runs rr6 rr5 hyb5 --tune --metric R@10 --name final9 --splits dev test && $(sub final9)"
 # ELECTRA-base cross-encoder (MS MARCO only), trained on hyb5 candidates with the same self-training labels
+step hyb5_train    "$PY -m src.dense --model $M/bienc_e5l_st --name bienc_e5l_st --splits train --bs 64 && $PY -m src.fuse --runs bienc_e5l_st hyb4 --tune --metric R@50 --name hyb5 --splits train"
 step rrst_train    "$PY -m src.train_reranker --init cross-encoder/ms-marco-electra-base --cand_run hyb5 --pseudo outputs/pseudo/final7.json --lr 2e-5 --grad_ckpt --out $M/rr_electra_st"
 step rrst_ret      "$PY -m src.rerank --model $M/rr_electra_st --cand_run hyb5 --name rr_el_st --splits dev test && $(sub rr_el_st)"
 step final10       "$PY -m src.fuse --runs rr_el_st rr6 hyb5 --tune --metric R@10 --name final10 --splits dev test && $(sub final10)"
