@@ -61,7 +61,8 @@ def main():
     ap.add_argument("--log_every", type=int, default=50)
     ap.add_argument("--pseudo", default=None, help="self-training labels from src/pseudo_label.py, added to training")
     ap.add_argument("--limit", type=int, default=None, help="debug: first N training instances")
-    ap.add_argument("--max_steps", type=int, default=None, help="debug: stop after N steps")
+    ap.add_argument("--max_steps", type=int, default=None, help="cap on optimisation steps (also the LR schedule length)")
+    ap.add_argument("--max_minutes", type=float, default=None, help="wall-clock guard: save and stop after N minutes")
     args = ap.parse_args()
     set_seed()
 
@@ -141,8 +142,12 @@ def main():
                 log(f"epoch {epoch} step {step}/{total} loss {run_loss / n_log:.4f} in-batch acc {run_acc / n_log:.3f} "
                     f"docs/batch {len(doc_ids)} ({time.time() - t0:.0f}s)")
                 run_loss, run_acc, n_log = 0.0, 0.0, 0
+            if args.max_minutes and time.time() - t0 > args.max_minutes * 60 and step < total:
+                log(f"time budget of {args.max_minutes:.0f} min reached at step {step}/{total}; stopping early")
+                total = step
             if step >= total:
                 break
+        args.completed_steps = step
         save_checkpoint(enc, args, epoch, t0)
         if step >= total:
             break
