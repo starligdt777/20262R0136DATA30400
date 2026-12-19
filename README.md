@@ -111,6 +111,21 @@ bash scripts/smoke_test.sh             # optional: few-minute check of every sta
 STUDENT_ID=<id> bash run_all.sh        # full pipeline (~12 GPU-hours on an L4) -> submissions/<id>_final.csv
 ```
 
+### Trained models
+
+The fine-tuned checkpoints are too large for the repository. They are stored as assets of the
+[`models-v1` release](https://github.com/starligdt777/20262R0136DATA30400/releases/tag/models-v1) (about 5 GB),
+together with the dev rankings of every run (`runs_dev.tar.gz`).
+
+```bash
+bash scripts/download_models.sh        # unpacks the seven checkpoints into outputs/models/
+STUDENT_ID=<id> bash run_all.sh        # skips training: retrieval, reranking and fusion only (about 3-4 GPU-hours)
+```
+
+These checkpoints are the ones behind the Kaggle submission. Without them `run_all.sh` trains everything from the
+public pretrained models; GPU training is not bit-for-bit deterministic even with fixed seeds, so retrained models
+reproduce the reported scores only approximately.
+
 `run_all.sh` also writes every intermediate submission as `submissions/<run>/<id>_final.csv`.
 Ranked candidate lists are stored in `outputs/runs/<run>/<split>.npz`, models in `outputs/models/`, and every
 evaluation is appended to `outputs/results.tsv`. Training steps are skipped when the model already exists (`FORCE=1`
