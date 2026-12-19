@@ -83,9 +83,18 @@ step rrpair_train  "$PY -m src.train_reranker --cand_run hyb --loss pairwise --o
 step rrpair_ret    "$PY -m src.rerank --model $M/rr_minilm_pair --cand_run hyb --name rr_pair --splits dev && $PY -m src.fuse --runs rr_pair hyb --tune --metric R@10 --name final_pair --splits dev"
 step rrpoint_train "$PY -m src.train_reranker --cand_run hyb --loss pointwise --out $M/rr_minilm_point"
 step rrpoint_ret   "$PY -m src.rerank --model $M/rr_minilm_point --cand_run hyb --name rr_point --splits dev && $PY -m src.fuse --runs rr_point hyb --tune --metric R@10 --name final_point --splits dev"
-# ELECTRA-base cross-encoder (MS MARCO only) instead of MiniLM; trained on hyb3 candidates, reranks hyb4
-step rrel_train    "$PY -m src.train_reranker --init cross-encoder/ms-marco-electra-base --cand_run hyb3 --lr 2e-5 --grad_ckpt --out $M/rr_electra"
-step rrel_ret      "$PY -m src.rerank --model $M/rr_electra --cand_run hyb4 --name rr_el --splits dev test && $(sub rr_el)"
-step final8        "$PY -m src.fuse --runs rr_el rr5 rr_h3 hyb4 --tune --metric R@10 --name final8 --splits dev test && $(sub final8)"
+
+# ---- session 6: self-training on the unlabelled test reviews (allowed by the task description) ----------
+# confident final7 predictions (dev-calibrated top-1 precision 0.8) on dev+test become extra training pairs
+step pseudo1       "$PY -m src.pseudo_label --run final7 --precision 0.8 --out outputs/pseudo/final7.json"
+step bienst_train  "$PY -m src.train_biencoder --init intfloat/e5-large-v2 --hn_runs hyb4 --pseudo outputs/pseudo/final7.json --lr 1e-5 --epochs 2 --out $M/bienc_e5l_st"
+step bienst_ret    "$PY -m src.dense --model $M/bienc_e5l_st --name bienc_e5l_st --splits train dev test --recompute --bs 64 && $(sub bienc_e5l_st)"
+step hyb5          "$PY -m src.fuse --runs bienc_e5l_st hyb4 --tune --metric R@50 --name hyb5 --splits train dev test && $(sub hyb5)"
+step rr6_ret       "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb5 --name rr6 --splits dev test && $(sub rr6)"
+step final9        "$PY -m src.fuse --runs rr6 rr5 hyb5 --tune --metric R@10 --name final9 --splits dev test && $(sub final9)"
+# ELECTRA-base cross-encoder (MS MARCO only), trained on hyb5 candidates with the same self-training labels
+step rrst_train    "$PY -m src.train_reranker --init cross-encoder/ms-marco-electra-base --cand_run hyb5 --pseudo outputs/pseudo/final7.json --lr 2e-5 --grad_ckpt --out $M/rr_electra_st"
+step rrst_ret      "$PY -m src.rerank --model $M/rr_electra_st --cand_run hyb5 --name rr_el_st --splits dev test && $(sub rr_el_st)"
+step final10       "$PY -m src.fuse --runs rr_el_st rr6 hyb5 --tune --metric R@10 --name final10 --splits dev test && $(sub final10)"
 
 echo "[$(date +%H:%M:%S)] queue finished"
