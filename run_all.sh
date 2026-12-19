@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end pipeline. Reproduces the final submission and every intermediate one reported
 # (BM25, zero-shot dense, fine-tuned dense, hybrids, LTR rerankers, ensembles) as submissions/<run>/<id>_final.csv.
-#   STUDENT_ID=<id> bash run_all.sh          # ~13 GPU-hours on one NVIDIA L4 (24 GB)
+#   STUDENT_ID=<id> bash run_all.sh          # ~12 GPU-hours on one NVIDIA L4 (24 GB)
 # Training steps are skipped when their model already exists (set FORCE=1 to retrain).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -76,23 +76,18 @@ sub rr5
 $PY -m src.fuse --runs rr5 rr4 rr_h3 hyb4 --tune --metric R@10 --name final7 --splits dev test
 sub final7
 
-# 9. Self-training: confident final7 predictions on the unlabelled dev/test queries become pseudo-labels (margin
-#    threshold calibrated on dev to precision 0.8); E5-large continues from step 5 on train + pseudo pairs with two
-#    hard negatives from hyb4's top-50, 704 steps (~125 + 10 min)
-$PY -m src.pseudo_label --run final7 --precision 0.8 --out outputs/pseudo/final7.json
-need $M/bienc_e5l_st/encoder_config.json && \
+# 9. Round 4: E5-large continues from its step-5 checkpoint for 550 steps with two hard negatives per query from
+#    hyb4's top-50 (~100 + 10 min). Only the labelled training split is used.
+need $M/bienc_e5l_r4/encoder_config.json && \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True $PY -m src.train_biencoder --init $M/bienc_e5l \
-        --hn_runs hyb4 --hn_lo 0 --hn_hi 50 --n_hard 2 --pseudo outputs/pseudo/final7.json \
-        --lr 1e-5 --epochs 4 --max_steps 704 --out $M/bienc_e5l_st
-$PY -m src.dense --model $M/bienc_e5l_st --name bienc_e5l_st --splits dev test --recompute --bs 64
-sub bienc_e5l_st
-$PY -m src.fuse --runs bienc_e5l_st hyb4 --tune --metric R@50 --name hyb5 --splits dev test
-sub hyb5
+        --hn_runs hyb4 --hn_lo 0 --hn_hi 50 --n_hard 2 --lr 1e-5 --epochs 4 --max_steps 550 --out $M/bienc_e5l_r4
+$PY -m src.dense --model $M/bienc_e5l_r4 --name bienc_e5l_r4 --splits dev test --recompute --bs 64
+sub bienc_e5l_r4
+$PY -m src.fuse --runs bienc_e5l_r4 hyb4 --tune --metric R@50 --name hyb6 --splits dev test
+sub hyb6
 
-# 10. Final ranking: the 2-epoch MiniLM reranker on hyb5's top-50, fused with hyb5 (~40 min)
-$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb5 --name rr6 --splits dev test
-sub rr6
-$PY -m src.fuse --runs rr6 hyb5 --tune --metric R@10 --name final9 --splits dev test
-sub final9
-cp submissions/final9/${STUDENT_ID}_final.csv submissions/${STUDENT_ID}_final.csv
+# 10. Final ranking: the step-7 reranker scores fused with the new first stage (weight tuned on dev R@10)
+$PY -m src.fuse --runs rr5 hyb6 --tune --metric R@10 --name final11 --splits dev test
+sub final11
+cp submissions/final11/${STUDENT_ID}_final.csv submissions/${STUDENT_ID}_final.csv
 echo "final submission: submissions/${STUDENT_ID}_final.csv"
