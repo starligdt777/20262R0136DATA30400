@@ -77,4 +77,15 @@ step final6       "$PY -m src.fuse --runs rr5 rr_h3 hyb4 --tune --metric R@10 --
 step final4w      "$PY -m src.fuse --runs rr4 rr_h3 hyb3 --tune --metric R@10 --name final4w --splits dev test && $(sub final4w)"
 step final7       "$PY -m src.fuse --runs rr5 rr4 rr_h3 hyb4 --tune --metric R@10 --name final7 --splits dev test && $(sub final7)"
 
+# ---- session 5: LTR loss ablation (dev only) and a base-size MS MARCO cross-encoder ---------------
+# same setup as rr (MiniLM, hyb candidates, 1 epoch, listwise); only the loss differs
+step rrpair_train  "$PY -m src.train_reranker --cand_run hyb --loss pairwise --out $M/rr_minilm_pair"
+step rrpair_ret    "$PY -m src.rerank --model $M/rr_minilm_pair --cand_run hyb --name rr_pair --splits dev && $PY -m src.fuse --runs rr_pair hyb --tune --metric R@10 --name final_pair --splits dev"
+step rrpoint_train "$PY -m src.train_reranker --cand_run hyb --loss pointwise --out $M/rr_minilm_point"
+step rrpoint_ret   "$PY -m src.rerank --model $M/rr_minilm_point --cand_run hyb --name rr_point --splits dev && $PY -m src.fuse --runs rr_point hyb --tune --metric R@10 --name final_point --splits dev"
+# ELECTRA-base cross-encoder (MS MARCO only) instead of MiniLM; trained on hyb3 candidates, reranks hyb4
+step rrel_train    "$PY -m src.train_reranker --init cross-encoder/ms-marco-electra-base --cand_run hyb3 --lr 2e-5 --grad_ckpt --out $M/rr_electra"
+step rrel_ret      "$PY -m src.rerank --model $M/rr_electra --cand_run hyb4 --name rr_el --splits dev test && $(sub rr_el)"
+step final8        "$PY -m src.fuse --runs rr_el rr5 rr_h3 hyb4 --tune --metric R@10 --name final8 --splits dev test && $(sub final8)"
+
 echo "[$(date +%H:%M:%S)] queue finished"
