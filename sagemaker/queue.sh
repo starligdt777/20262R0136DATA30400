@@ -111,6 +111,17 @@ step rr6_ret      "$PY -m src.rerank --model $M/rr_minilm2 --cand_run hyb5 --nam
 # one fusion weight only: differences between the earlier multi-run ensembles were within dev noise (+-1 point)
 step final9       "$PY -m src.fuse --runs rr6 hyb5 --tune --metric R@10 --name final9 --splits dev test && $(sub final9)"
 
+# ---- session 7: the same continued training without any test data; about 110 minutes in total ----------
+# Session 6 changed three things at once (more steps, harder negatives, pseudo-labels on test queries). This run drops
+# the pseudo-labels, so nothing from the test queries reaches training: it is both the ablation and the final model.
+# 550 steps = 97 min at the 10.6 s/step measured in session 6 (704 steps there); --max_minutes is the hard guard.
+R4_TRAIN="$PY -m src.train_biencoder --init $M/bienc_e5l --hn_runs hyb4 --hn_lo 0 --hn_hi 50 --lr 1e-5 --epochs 4 --max_steps 550 --max_minutes 102 --out $M/bienc_e5l_r4"
+step bienr4_train "t0=\$SECONDS; PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True $R4_TRAIN --n_hard 2 || { [ \$((SECONDS - t0)) -lt 600 ] && echo 'retrying with --n_hard 1' && $R4_TRAIN --n_hard 1; }"
+step bienr4_ret   "$PY -m src.dense --model $M/bienc_e5l_r4 --name bienc_e5l_r4 --splits dev test --recompute --bs 64 && $(sub bienc_e5l_r4)"
+step hyb6         "$PY -m src.fuse --runs bienc_e5l_r4 hyb4 --tune --metric R@50 --name hyb6 --splits dev test && $(sub hyb6)"
+# existing reranker scores (rr5, on hyb4's top-50): re-reranking the new top-50 took 35 min for +0.2 points in session 6
+step final11      "$PY -m src.fuse --runs rr5 hyb6 --tune --metric R@10 --name final11 --splits dev test && $(sub final11)"
+
 if [ "${EXTRA:-0}" != 1 ]; then
     echo "[$(date +%H:%M:%S)] queue finished (EXTRA=1 also runs the LTR loss ablation and the ELECTRA reranker, ~5 h)"
     exit 0
